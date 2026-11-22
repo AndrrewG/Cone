@@ -270,13 +270,12 @@ class ConeApp:
         )
         gc.collect()
 
-        # Establish wireless link (STA credentials first, fallback to 'TrafficCone' AP)
+        # Start standalone 'TrafficCone' Wi-Fi hotspot (AP-only, no house Wi-Fi)
         self.wifi = ConeWiFi(
             ap_ssid=config.WIFI_AP_SSID,
             ap_password=config.WIFI_AP_PASSWORD,
-            connect_timeout_ms=config.WIFI_CONNECT_TIMEOUT_MS,
         )
-        w_stat = self.wifi.connect_or_start_ap()
+        w_stat = self.wifi.start_ap()
         gc.collect()
 
         self.sentry = SentryGuard(
@@ -363,112 +362,131 @@ class ConeApp:
         # 50 Hz (20 ms) holonomic loop; throttles to 5 Hz (200 ms) during Sentry WATCH
         tick = 0
         watch_tick = 0
+        err_streak = 0
         while True:
-            if self.sentry and self.sentry.is_low_power_watch():
-                self.sentry.update()
-                # Remain in 5 Hz sleep unless tamper just tripped ALARM
-                if self.sentry.is_low_power_watch():
-                    if watch_tick == 0:
-                        if self.wifi:
-                            self.wifi.check_link()
-                        b_stat = self.battery.update()
-                        self._b_critical = bool(b_stat["is_critical"])
-                        if self._b_critical and self.yukon.is_main_output_enabled():
-                            self.yukon.disable_main_output()
-                            self.battery.save()
-                        self.board_temp_c = self.yukon.read_temperature()
-                    watch_tick = (watch_tick + 1) % 5
-                    await asyncio.sleep_ms(config.SENTRY_WATCH_INTERVAL_MS)
-                    continue
+            try:
+                if self.sentry and self.sentry.is_low_power_watch():
+                    self.sentry.update()
+                    # Remain in 5 Hz sleep unless tamper just tripped ALARM
+                    if self.sentry.is_low_power_watch():
+                        if watch_tick == 0:
+                            if self.wifi:
+                                self.wifi.check_link()
+                            b_stat = self.battery.update()
+                            self._b_critical = bool(b_stat["is_critical"])
+                            if self._b_critical and self.yukon.is_main_output_enabled():
+                                self.yukon.disable_main_output()
+                                self.battery.save()
+                            self.board_temp_c = self.yukon.read_temperature()
+                        watch_tick = (watch_tick + 1) % 5
+                        err_streak = 0
+                        await asyncio.sleep_ms(config.SENTRY_WATCH_INTERVAL_MS)
+                        continue
 
-            if (tick % 5) == 0:
-                b_stat = self.battery.update()
-                self._b_critical = bool(b_stat["is_critical"])
+                if (tick % 5) == 0:
+                    b_stat = self.battery.update()
+                    self._b_critical = bool(b_stat["is_critical"])
 
-                # Critical 3S LiPo over-discharge protection
-                if self._b_critical and self.yukon.is_main_output_enabled():
-                    print("[ARSE-SAFETY] Critical cell voltage! Isolating main power bus.")
-                    if self.patterns and self.patterns.is_active():
-                        self.patterns.stop("Critical battery cutoff")
-                    self.drive.estop()
-                    self.lights.set_mode("off")
-                    if self.audio:
-                        self.audio.stop()
-                    self.yukon.disable_main_output()
-                    self.battery.save()
+                    # Critical 3S LiPo over-discharge protection
+                    if self._b_critical and self.yukon.is_main_output_enabled():
+                        print("[ARSE-SAFETY] Critical cell voltage! Isolating main power bus.")
+                        if self.patterns and self.patterns.is_active():
+                            self.patterns.stop("Critical battery cutoff")
+                        self.drive.estop()
+                        self.lights.set_mode("off")
+                        if self.audio:
+                            self.audio.stop()
+                        self.yukon.disable_main_output()
+                        self.battery.save()
 
-                if self.imu:
+                    if self.imu:
+                        try:
+                            self.imu_state = self.imu.update_ahrs()
+                        except Exception:
+                            self.imu_state["online"] = False
+
+                    if self.sentry and self.sentry.is_enabled():
+                        self.sentry.update()
+                    else:
+                        if self.gps:
+                            self.gps.update()
+
+                        if not (self.patterns and self.patterns.is_active()):
+                            # Closed-loop autonomous GNSS waypoint update (10 Hz)
+                            gps_st = self.gps.get_status() if self.gps else {"has_fix": False}
+                            vx, vy, om, nav_active, sfx = self.nav.update(gps_st, self.imu_state, b_stat)
+                            self.drive.set_auto_twist(vx, vy, om, active=nav_active)
+                            led_cmd = self.nav.pop_light_cmd()
+                            if led_cmd and self.yukon.is_main_output_enabled():
+                                try:
+                                    self.lights.set_mode(led_cmd)
+                                except Exception:
+                                    pass
+                            if sfx and self.audio and self.yukon.is_main_output_enabled():
+                                try:
+                                    self.audio.play(sfx)
+                                except Exception:
+                                    pass
+                elif self.imu and self.imu_state.get("online"):
+                    # Zero-allocation 50 Hz gyro Z heading integration between 10 Hz mag updates
                     try:
-                        self.imu_state = self.imu.update_ahrs()
+                        self.imu_state["heading_deg"] = round(self.imu.step_fast_50hz(), 1)
                     except Exception:
                         self.imu_state["online"] = False
 
-                if self.sentry and self.sentry.is_enabled():
-                    self.sentry.update()
-                else:
-                    if self.gps:
-                        self.gps.update()
+                safety_ok = (not self.imu_state.get("tilt_fault", False)) and (not self._b_critical)
 
-                    if not (self.patterns and self.patterns.is_active()):
-                        # Closed-loop autonomous GNSS waypoint update (10 Hz)
-                        gps_st = self.gps.get_status() if self.gps else {"has_fix": False}
-                        vx, vy, om, nav_active, sfx = self.nav.update(gps_st, self.imu_state, b_stat)
-                        self.drive.set_auto_twist(vx, vy, om, active=nav_active)
-                        led_cmd = self.nav.pop_light_cmd()
-                        if led_cmd and self.yukon.is_main_output_enabled():
-                            try:
-                                self.lights.set_mode(led_cmd)
-                            except Exception:
-                                pass
-                        if sfx and self.audio and self.yukon.is_main_output_enabled():
-                            try:
-                                self.audio.play(sfx)
-                            except Exception:
-                                pass
-            elif self.imu and self.imu_state.get("online"):
-                # Zero-allocation 50 Hz gyro Z heading integration between 10 Hz mag updates
-                try:
-                    self.imu_state["heading_deg"] = round(self.imu.step_fast_50hz(), 1)
-                except Exception:
-                    self.imu_state["online"] = False
-
-            safety_ok = (not self.imu_state.get("tilt_fault", False)) and (not self._b_critical)
-
-            # 50 Hz GPS-free dead-reckoning routine update
-            if self.patterns and self.patterns.is_active():
-                if (not safety_ok) or (not self.drive.armed) or (not self.imu_state.get("online", False)):
-                    reason = (
-                        "Tilt / tip-over safety"
-                        if self.imu_state.get("tilt_fault")
-                        else ("Motors disarmed" if not self.drive.armed else "Safety cutoff")
-                    )
-                    self.patterns.stop(reason)
+                # 50 Hz GPS-free dead-reckoning routine update
+                if self.patterns and self.patterns.is_active():
+                    if (not safety_ok) or (not self.drive.armed) or (not self.imu_state.get("online", False)):
+                        reason = (
+                            "Tilt / tip-over safety"
+                            if self.imu_state.get("tilt_fault")
+                            else ("Motors disarmed" if not self.drive.armed else "Safety cutoff")
+                        )
+                        self.patterns.stop(reason)
+                        self.drive.set_routine_wheels(0.0, 0.0, 0.0, active=False)
+                    else:
+                        w0, w1, w2, pat_active = self.patterns.step()
+                        self.drive.set_routine_wheels(w0, w1, w2, active=pat_active)
+                elif self.drive._routine_active:
                     self.drive.set_routine_wheels(0.0, 0.0, 0.0, active=False)
-                else:
-                    w0, w1, w2, pat_active = self.patterns.step()
-                    self.drive.set_routine_wheels(w0, w1, w2, active=pat_active)
-            elif self.drive._routine_active:
-                self.drive.set_routine_wheels(0.0, 0.0, 0.0, active=False)
 
-            # 50 Hz motor slew & safety gate
-            self.drive.tick(safety_ok=safety_ok)
+                # 50 Hz motor slew & safety gate
+                self.drive.tick(safety_ok=safety_ok)
 
-            # 20 Hz LED & audio updates (sub-ticks 0 & 2 of each 100 ms block)
-            sub = tick % 5
-            if sub == 0 or sub == 2:
-                self.lights.tick()
-                if self.audio:
-                    self.audio.tick()
+                # 20 Hz LED & audio updates (sub-ticks 0 & 2 of each 100 ms block)
+                sub = tick % 5
+                if sub == 0 or sub == 2:
+                    self.lights.tick()
+                    if self.audio:
+                        self.audio.tick()
 
-            if tick == 0:
-                if self.wifi:
-                    self.wifi.check_link()
-                self.board_temp_c = self.yukon.read_temperature()
-                self.drive.sample_driver_diagnostics()
-                if (not self.drive.armed) or (self.drive.active_source == "idle"):
-                    gc.collect()
+                if tick == 0:
+                    if self.wifi:
+                        self.wifi.check_link()
+                    self.board_temp_c = self.yukon.read_temperature()
+                    self.drive.sample_driver_diagnostics()
+                    if (not self.drive.armed) or (self.drive.active_source == "idle"):
+                        gc.collect()
 
-            tick = (tick + 1) % 50
+                err_streak = 0
+                tick = (tick + 1) % 50
+            except MemoryError:
+                gc.collect()
+                err_streak += 1
+                print("[ARSE-LOOP] MemoryError recovered (streak={})".format(err_streak))
+                if err_streak >= 3:
+                    if self.patterns and self.patterns.is_active():
+                        self.patterns.stop("Memory fault")
+                    self.drive.estop()
+            except Exception as e:
+                err_streak += 1
+                print("[ARSE-LOOP] Tick error:", e)
+                if err_streak >= 5:
+                    if self.patterns and self.patterns.is_active():
+                        self.patterns.stop("Loop fault")
+                    self.drive.estop()
             await asyncio.sleep_ms(20)
 
     async def run_async(self):

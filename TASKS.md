@@ -87,7 +87,7 @@
   - Enforce centripetal tip-over speed clamping $v_{\text{safe}} = \min\left(v_{\text{req}}, \sqrt{a_{c,\max} \cdot r}\right)$ across `"indoor"` and `"outdoor"` presets.
   - **Verification:** Desktop `pytest` tests verifying centripetal speed clamping on tight radii, radial drift correction, and all four orientation modes.
 
-- [ ] **Task 2.3 — Regular `polygon` Routine (`arse-mission/v1` Export) & `sentry` Picket (`nav/pattern_runner.py`):**
+- [x] **Task 2.3 — Regular `polygon` Routine (`arse-mission/v1` Export) & `sentry` Picket (`nav/pattern_runner.py`):**
   - Implement `polygon(sides, side_length_m, laps, vertex_dwell_s, orientation_mode)` ($n \ge 3$) computing circumradius $R = \frac{s}{2\sin(\pi/n)}$, trapezoidal leg profiles, corner dwells, and `export_polygon_as_mission()` emitting valid relative-metre `arse-mission/v1` JSON (`anchor_to_current_gps: true`, $n \le 24$).
   - Implement `sentry(width_m, dwell_s, speed_mps)` oscillating laterally across a `width_m` picket line while holding outward heading `psi_0_deg` with `"police"` / `"strobe"` LEDs.
   - **Verification:** Desktop `pytest` tests covering circumradius/vertex maths, `arse-mission/v1` export bounds ($n > 24$ rejection), and picket oscillation reversals.

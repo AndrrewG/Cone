@@ -19,11 +19,6 @@ try:
 except ImportError:
     import json
 
-try:
-    import ubinascii as _binascii
-except ImportError:
-    import binascii as _binascii
-
 from security.auth_manager import AuthRateLimitError
 
 _QUERY_TOKEN_ROUTES = ("/api/follow/beacon", "/api/follow/stamp", "/ws/follow")
@@ -77,40 +72,6 @@ def _extract_query_token(query_str):
             v = v.strip()
             return v[:256] if v else ""
     return None
-
-
-def _normalise_ota_rel_path(raw_path):
-    if not isinstance(raw_path, str) or not raw_path or raw_path[0] in ("/", "\\"):
-        return None
-    rel = raw_path.replace("\\", "/")
-    if ":" in rel or "\x00" in rel:
-        return None
-    for ch in rel:
-        if ord(ch) < 0x20:
-            return None
-    for seg in rel.split("/"):
-        if not seg or seg == ".." or seg.startswith(".") or seg.lower() in ("secrets.json", "secrets.py"):
-            return None
-    return rel
-
-
-def _ensure_parent_dirs(rel_path):
-    idx = rel_path.rfind("/")
-    if idx <= 0:
-        return
-    parent = rel_path[:idx]
-    if hasattr(os, "makedirs"):
-        os.makedirs(parent, exist_ok=True)
-        return
-    cur = ""
-    for seg in parent.split("/"):
-        if seg:
-            cur = seg if not cur else (cur + "/" + seg)
-            if _stat_mode(cur) != 0x4000:
-                try:
-                    os.mkdir(cur)
-                except OSError:
-                    pass
 
 
 class TelemetryServer:
@@ -167,6 +128,12 @@ class TelemetryServer:
         print("[ARSE-WEB] Operator terminal & API listening on port {}".format(self.port))
         return self._server
 
+    async def _drain(self, writer, timeout_s=4):
+        try:
+            await asyncio.wait_for(writer.drain(), timeout_s)
+        except RuntimeError:
+            await writer.drain()
+
     async def _send_json(self, writer, status_code, status_text, payload, extra_headers=None):
         gc.collect()
         body = json.dumps(payload).encode("utf-8")
@@ -189,10 +156,14 @@ class TelemetryServer:
         writer.write(hdr.encode("utf-8"))
         writer.write(body)
         del body
-        await writer.drain()
+        await self._drain(writer)
 
     async def _send_static_file(self, writer, file_path, content_type):
+        waited = 0
         while self._html_busy:
+            if waited >= 300:
+                return
+            waited += 1
             if hasattr(asyncio, "sleep_ms"):
                 await asyncio.sleep_ms(15)
             else:
@@ -212,13 +183,13 @@ class TelemetryServer:
                 writer.write(hdr.encode("utf-8"))
                 del hdr
                 headers_sent = True
-                await writer.drain()
+                await self._drain(writer)
                 while True:
                     n = fh.readinto(buf)
                     if not n:
                         break
                     writer.write(mv if n == 512 else mv[:n])
-                    await writer.drain()
+                    await self._drain(writer)
             else:
                 size = os.stat(file_path)[6]
                 self._file_reserve = None
@@ -232,13 +203,13 @@ class TelemetryServer:
                     writer.write(hdr.encode("utf-8"))
                     del hdr
                     headers_sent = True
-                    await writer.drain()
+                    await self._drain(writer)
                     while True:
                         n = f.readinto(buf)
                         if not n:
                             break
                         writer.write(mv if n == 512 else mv[:n])
-                        await writer.drain()
+                        await self._drain(writer)
                 finally:
                     f.close()
                     del f
@@ -253,7 +224,7 @@ class TelemetryServer:
             if not headers_sent:
                 writer.write(b"HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\n\r\n")
                 writer.write("Error loading UI: {}".format(e).encode("utf-8"))
-                await writer.drain()
+                await self._drain(writer, 2)
         finally:
             self._html_busy = False
             gc.collect()
@@ -466,36 +437,6 @@ class TelemetryServer:
             res["nav"] = app.nav.get_status(gps_st)
             return res
 
-        if path == "/api/ota/chunk":
-            rel = _normalise_ota_rel_path(data.get("path", ""))
-            if rel is None:
-                return {"ok": False, "error": "Invalid OTA path"}
-            mode = "wb" if data.get("mode") == "wb" else "ab"
-            b64 = data.pop("b64", "")
-            if not isinstance(b64, str):
-                return {"ok": False, "error": "Invalid base64 payload"}
-            self.close_static_cache()
-            gc.collect()
-            raw = _binascii.a2b_base64(b64)
-            del b64
-            _ensure_parent_dirs(rel)
-            if mode == "wb":
-                alt = (rel[:-4] + ".py") if rel.endswith(".mpy") else ((rel[:-3] + ".mpy") if rel.endswith(".py") else None)
-                if alt:
-                    try:
-                        os.remove(alt)
-                    except OSError:
-                        pass
-            with open(rel, mode) as f:
-                f.write(raw)
-            del raw
-            gc.collect()
-            return {"ok": True}
-
-        if path == "/api/ota/reboot":
-            asyncio.create_task(self._deferred_reboot())
-            return {"ok": True}
-
         if path == "/api/routines/start":
             patterns = getattr(app, "patterns", None)
             if patterns is None:
@@ -598,22 +539,17 @@ class TelemetryServer:
 
         return None
 
-    async def _deferred_reboot(self):
-        if hasattr(asyncio, "sleep_ms"):
-            await asyncio.sleep_ms(350)
-        else:
-            await asyncio.sleep(0.35)
-        if self.app.sentry and self.app.sentry.is_enabled():
-            self.app.sentry.disarm()
-        if self.app.battery:
-            self.app.battery.save()
-        if self.app.drive:
-            self.app.drive.estop()
-        import machine
-        machine.reset()
-
     async def _handle_client(self, reader, writer):
+        waited = 0
         while self._client_busy:
+            if waited >= 400:
+                try:
+                    writer.close()
+                    await asyncio.wait_for(writer.wait_closed(), 1)
+                except Exception:
+                    pass
+                return
+            waited += 1
             if hasattr(asyncio, "sleep_ms"):
                 await asyncio.sleep_ms(10)
             else:
@@ -677,7 +613,7 @@ class TelemetryServer:
                     return
                 if path in ("/favicon.ico", "/generate_204"):
                     writer.write(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
-                    await writer.drain()
+                    await self._drain(writer, 2)
                     return
                 if path == "/api/health":
                     locked = bool(auth.get_public_status()["locked"]) if auth else False
@@ -776,13 +712,15 @@ class TelemetryServer:
                     await self._send_json(writer, 400, "Bad Request", {"ok": False, "error": str(e)})
             else:
                 await self._send_json(writer, 404, "Not Found", {"ok": False, "error": "Not found"})
+        except asyncio.TimeoutError:
+            pass
         except Exception as e:
             print("[ARSE-WEB] Client error:", e)
         finally:
             self._client_busy = False
             try:
                 writer.close()
-                await writer.wait_closed()
+                await asyncio.wait_for(writer.wait_closed(), 2)
             except Exception:
                 pass
             self._req_count += 1

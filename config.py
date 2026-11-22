@@ -35,8 +35,16 @@ BATTERY_SAVE_INTERVAL_MS = 30000
 # ------------------------------------------------------------------------------
 # Wireless Command Link & Field Telemetry UI
 # ------------------------------------------------------------------------------
-WIFI_AP_SSID = "TrafficCone"    # Retained standalone field hotspot SSID
-WIFI_AP_PASSWORD = ""           # Open AP fallback when outside station coverage
+WIFI_AP_SSID = "TrafficCone"    # Standalone field hotspot SSID
+def _load_ap_password():
+    try:
+        import json
+        with open("secrets.json", "r") as f:
+            return str(json.load(f).get("ap_password", ""))
+    except Exception:
+        return ""
+
+WIFI_AP_PASSWORD = _load_ap_password()  # Loaded from git-ignored secrets.json ("ap_password")
 WIFI_CONNECT_TIMEOUT_MS = 9000
 WEB_SERVER_PORT = 80
 

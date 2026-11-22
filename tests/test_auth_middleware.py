@@ -1666,111 +1666,22 @@ class CredentialsOtaAndRedactionTests(BaseMiddlewareAsyncTestCase):
         )
         self.assertEqual(r_b_new["status"], 200)
 
-    async def test_ota_chunk_writes_valid_relative_files_and_rejects_path_traversal(self):
+    async def test_ota_endpoints_are_removed_and_return_404(self):
         tok = await self.login_operator()
         hdr = {"Authorization": f"Bearer {tok}"}
 
-        orig_cwd = os.getcwd()
-        with tempfile.TemporaryDirectory() as ota_dir:
-            os.chdir(ota_dir)
-            try:
-                # 1. Valid top-level write + append + nested subdirectory creation
-                part1 = b"# ARSE OTA line 1\n"
-                part2 = b"VALUE = 42\n"
-                r1 = await self.http_request(
-                    "POST",
-                    "/api/ota/chunk",
-                    headers=hdr,
-                    json_body={
-                        "path": "ota_test.py",
-                        "mode": "wb",
-                        "b64": base64.b64encode(part1).decode("ascii"),
-                    },
-                )
-                self.assertEqual(r1["status"], 200)
+        r_chunk = await self.http_request(
+            "POST",
+            "/api/ota/chunk",
+            headers=hdr,
+            json_body={"path": "ota_test.py", "mode": "wb", "b64": "cHduZWQ="},
+        )
+        self.assertEqual(r_chunk["status"], 404)
 
-                r2 = await self.http_request(
-                    "POST",
-                    "/api/ota/chunk",
-                    headers=hdr,
-                    json_body={
-                        "path": "ota_test.py",
-                        "mode": "ab",
-                        "b64": base64.b64encode(part2).decode("ascii"),
-                    },
-                )
-                self.assertEqual(r2["status"], 200)
-                with open(os.path.join(ota_dir, "ota_test.py"), "rb") as f:
-                    self.assertEqual(f.read(), part1 + part2)
-
-                nested_payload = b"def helper():\n    return True\n"
-                r_nested = await self.http_request(
-                    "POST",
-                    "/api/ota/chunk",
-                    headers=hdr,
-                    json_body={
-                        "path": "drivers/sub_mod/helper.py",
-                        "mode": "wb",
-                        "b64": base64.b64encode(nested_payload).decode("ascii"),
-                    },
-                )
-                self.assertEqual(r_nested["status"], 200)
-                with open(
-                    os.path.join(ota_dir, "drivers", "sub_mod", "helper.py"), "rb"
-                ) as f:
-                    self.assertEqual(f.read(), nested_payload)
-
-                # 2. Path traversal, absolute paths, dotfiles, drive letters & secrets -> 400!
-                malicious_paths = [
-                    "",
-                    ".",
-                    "..",
-                    "../secrets.json",
-                    "..\\secrets.json",
-                    "drivers/../../escape.py",
-                    "/etc/passwd",
-                    "/flash/secrets.json",
-                    ".git/config",
-                    ".github/workflows/ci.yml",
-                    "C:\\Windows\\win.ini",
-                    "C:/temp/evil.py",
-                    "secrets.json",
-                ]
-                for bad_path in malicious_paths:
-                    with self.subTest(bad_path=bad_path):
-                        r_bad = await self.http_request(
-                            "POST",
-                            "/api/ota/chunk",
-                            headers=hdr,
-                            json_body={
-                                "path": bad_path,
-                                "mode": "wb",
-                                "b64": base64.b64encode(b"pwned").decode("ascii"),
-                            },
-                        )
-                        self.assertEqual(
-                            r_bad["status"],
-                            400,
-                            msg=f"Malicious OTA path {bad_path!r} was not rejected with 400!",
-                        )
-            finally:
-                os.chdir(orig_cwd)
-
-        # 3. Verify operator POST /api/ota/reboot schedules _deferred_reboot cleanly
-        reboot_scheduled = []
-
-        async def _fake_deferred_reboot():
-            reboot_scheduled.append(True)
-
-        with mock.patch.object(
-            self.server, "_deferred_reboot", side_effect=_fake_deferred_reboot
-        ):
-            r_reb = await self.http_request(
-                "POST", "/api/ota/reboot", headers=hdr, json_body={}
-            )
-            self.assertEqual(r_reb["status"], 200)
-            await asyncio.sleep(0)
-            self.assertEqual(reboot_scheduled, [True])
+        r_reb = await self.http_request(
+            "POST", "/api/ota/reboot", headers=hdr, json_body={}
+        )
+        self.assertEqual(r_reb["status"], 404)
 
     async def test_telemetry_endpoint_never_leaks_tokens_hashes_salts_or_passwords(self):
         tok = await self.login_operator()

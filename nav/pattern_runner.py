@@ -124,6 +124,13 @@ class PatternRunner:
         self.stop_reason = ""
 
         self.side_length_m = 0.80
+        self.polygon_sides = 4
+        self.polygon_circumradius_m = 0.80 / math.sqrt(2.0)
+        self.sentry_width_m = 1.20
+        self.vertex_dwell_s = 0.0
+        self._dwell_rem_s = 0.0
+        self._poly_cx_m = 0.40
+        self._poly_cy_m = -0.40
         self.circle_radius_m = 0.50
         self.circle_direction = "ccw"
         self._circle_dir_sign = 1.0
@@ -225,6 +232,7 @@ class PatternRunner:
         self.cmd_omega_dps = 0.0
         self.routine_progress = 0.0
         self.stop_reason = ""
+        self._dwell_rem_s = 0.0
         self._last_step_ms = _ticks_ms()
 
     def start(self, routine, preset="indoor", params=None):
@@ -251,6 +259,24 @@ class PatternRunner:
                 direction=p.get("direction", "ccw"),
                 speed_mps=p.get("speed_mps", cfg["default_speed_mps"]),
                 orientation_mode=p.get("orientation_mode", "tangent"),
+                preset=p_name,
+            )
+        if r_name == "polygon":
+            return self.start_polygon(
+                sides=p.get("sides", 4),
+                side_length_m=p.get("side_length_m", cfg["default_side_m"]),
+                laps=p.get("laps", 1),
+                vertex_dwell_s=p.get("vertex_dwell_s", 0.5),
+                orientation_mode=p.get("orientation_mode", "compass_locked"),
+                speed_mps=p.get("speed_mps", cfg["default_speed_mps"]),
+                preset=p_name,
+            )
+        if r_name == "sentry":
+            return self.start_sentry(
+                width_m=p.get("width_m", 1.2),
+                dwell_s=p.get("dwell_s", 1.0),
+                speed_mps=p.get("speed_mps", cfg["default_speed_mps"]),
+                laps=p.get("laps", 0),
                 preset=p_name,
             )
         raise ValueError("Unsupported routine: {}".format(routine))
@@ -291,6 +317,8 @@ class PatternRunner:
         self._wp_count = 4
 
         self.side_length_m = side_m
+        self.vertex_dwell_s = 0.0
+        self._dwell_rem_s = 0.0
         self.speed_req_mps = max(self.min_crawl_mps, min(self.max_speed_mps, raw_spd))
         self.laps = laps_i
         self.completed_laps = 0
@@ -369,8 +397,186 @@ class PatternRunner:
         self._emit_sound("ACK_MISSION_START")
         return self.get_status()
 
+    def start_polygon(
+        self,
+        sides=4,
+        side_length_m=0.80,
+        laps=1,
+        vertex_dwell_s=0.5,
+        orientation_mode="compass_locked",
+        speed_mps=None,
+        preset=None,
+    ):
+        p_name = self.preset if preset is None else self._resolve_preset_name(preset)
+        cfg = self.PRESETS[p_name]
+        n = _strict_int(sides, "sides")
+        if n < 3 or n > self.MAX_VERTICES:
+            raise ValueError("sides must be between 3 and {}".format(self.MAX_VERTICES))
+        side_m = _finite_float(side_length_m, "side_length_m")
+        if side_m < 0.10 or side_m > 10.0:
+            raise ValueError("side_length_m must be between 0.10 and 10.0 metres")
+        laps_i = _strict_int(laps, "laps")
+        if laps_i < 0 or laps_i > 100:
+            raise ValueError("laps must be between 0 and 100")
+        dwell_s = _finite_float(vertex_dwell_s, "vertex_dwell_s")
+        if dwell_s < 0.0 or dwell_s > 30.0:
+            raise ValueError("vertex_dwell_s must be between 0.0 and 30.0 seconds")
+        if not isinstance(orientation_mode, str):
+            raise ValueError("Invalid orientation_mode: {}".format(orientation_mode))
+        orient = orientation_mode.strip().lower()
+        if orient not in self.ORIENTATION_MODES:
+            raise ValueError("Invalid orientation_mode: {}".format(orientation_mode))
+        raw_spd = cfg["default_speed_mps"] if speed_mps is None else _finite_float(speed_mps, "speed_mps")
+        if raw_spd <= 0.0:
+            raise ValueError("speed_mps must be positive")
+
+        if preset is not None:
+            self.apply_preset(p_name)
+        gc.collect()
+        self._anchor_origin()
+
+        step_ang = (2.0 * math.pi) / float(n)
+        x_m = 0.0
+        y_m = 0.0
+        ang = 0.0
+        sum_x = 0.0
+        sum_y = 0.0
+        for k in range(n):
+            x_m += side_m * math.cos(ang)
+            y_m += side_m * math.sin(ang)
+            self._wp_x_m[k] = x_m
+            self._wp_y_m[k] = y_m
+            sum_x += x_m
+            sum_y += y_m
+            ang -= step_ang
+
+        self._wp_count = n
+        self.polygon_sides = n
+        self.side_length_m = side_m
+        self.polygon_circumradius_m = side_m / (2.0 * math.sin(math.pi / float(n)))
+        self._poly_cx_m = sum_x / float(n)
+        self._poly_cy_m = sum_y / float(n)
+        self.vertex_dwell_s = dwell_s
+        self._dwell_rem_s = 0.0
+        self.speed_req_mps = max(self.min_crawl_mps, min(self.max_speed_mps, raw_spd))
+        self.laps = laps_i
+        self.completed_laps = 0
+        self.leg_index = 0
+        self.orientation_mode = orient
+        self.active_routine = "polygon"
+        self.state = "RUNNING"
+        self._set_leds("beacon")
+        self._emit_sound("ACK_MISSION_START")
+        return self.get_status()
+
+    def export_polygon_as_mission(
+        self,
+        sides=4,
+        side_length_m=0.80,
+        vertex_dwell_s=0.5,
+        orientation_mode="compass_locked",
+        preset=None,
+    ):
+        p_name = self.preset if preset is None else self._resolve_preset_name(preset)
+        n = _strict_int(sides, "sides")
+        if n < 3 or n > self.MAX_VERTICES:
+            raise ValueError("sides must be between 3 and {}".format(self.MAX_VERTICES))
+        side_m = _finite_float(side_length_m, "side_length_m")
+        if side_m < 0.10 or side_m > 10.0:
+            raise ValueError("side_length_m must be between 0.10 and 10.0 metres")
+        dwell_s = _finite_float(vertex_dwell_s, "vertex_dwell_s")
+        if dwell_s < 0.0 or dwell_s > 30.0:
+            raise ValueError("vertex_dwell_s must be between 0.0 and 30.0 seconds")
+        if not isinstance(orientation_mode, str):
+            raise ValueError("Invalid orientation_mode: {}".format(orientation_mode))
+        orient = orientation_mode.strip().lower()
+        if orient not in self.ORIENTATION_MODES:
+            raise ValueError("Invalid orientation_mode: {}".format(orientation_mode))
+
+        psi_rad = math.radians(self._read_heading_deg())
+        cos_p = math.cos(psi_rad)
+        sin_p = math.sin(psi_rad)
+        step_ang = (2.0 * math.pi) / float(n)
+        x_m = 0.0
+        y_m = 0.0
+        ang = 0.0
+        wps = []
+        for k in range(n):
+            x_m += side_m * math.cos(ang)
+            y_m += side_m * math.sin(ang)
+            north_m = round(x_m * cos_p + y_m * sin_p, 3)
+            east_m = round(x_m * sin_p - y_m * cos_p, 3)
+            wps.append({
+                "label": "V{}".format(k + 1),
+                "north_m": north_m,
+                "east_m": east_m,
+                "dwell_s": round(dwell_s, 2),
+                "lights": "beacon",
+                "sound": "boop" if k < n - 1 else "meep_meep",
+            })
+            ang -= step_ang
+
+        return {
+            "schema": "arse-mission/v1",
+            "name": "{}-gon ({}m)".format(n, round(side_m, 2)),
+            "anchor_to_current_gps": True,
+            "style": "glide" if orient == "compass_locked" else "turn",
+            "speed_mode": "indoor" if p_name == "indoor" else "normal",
+            "waypoints": wps,
+        }
+
+    def start_sentry(
+        self,
+        width_m=1.20,
+        dwell_s=1.0,
+        speed_mps=None,
+        laps=0,
+        preset=None,
+    ):
+        p_name = self.preset if preset is None else self._resolve_preset_name(preset)
+        cfg = self.PRESETS[p_name]
+        w_m = _finite_float(width_m, "width_m")
+        if w_m < 0.20 or w_m > 10.0:
+            raise ValueError("width_m must be between 0.20 and 10.0 metres")
+        dw_s = _finite_float(dwell_s, "dwell_s")
+        if dw_s < 0.0 or dw_s > 30.0:
+            raise ValueError("dwell_s must be between 0.0 and 30.0 seconds")
+        laps_i = _strict_int(laps, "laps")
+        if laps_i < 0 or laps_i > 100:
+            raise ValueError("laps must be between 0 and 100")
+        raw_spd = cfg["default_speed_mps"] if speed_mps is None else _finite_float(speed_mps, "speed_mps")
+        if raw_spd <= 0.0:
+            raise ValueError("speed_mps must be positive")
+
+        if preset is not None:
+            self.apply_preset(p_name)
+        gc.collect()
+        self._anchor_origin()
+
+        half_w = 0.5 * w_m
+        self._wp_x_m[0], self._wp_y_m[0] = 0.0, half_w
+        self._wp_x_m[1], self._wp_y_m[1] = 0.0, -half_w
+        self._wp_count = 2
+
+        self.sentry_width_m = w_m
+        self.side_length_m = w_m
+        self.vertex_dwell_s = dw_s
+        self._dwell_rem_s = 0.0
+        self.speed_req_mps = max(self.min_crawl_mps, min(self.max_speed_mps, raw_spd))
+        self.laps = laps_i
+        self.completed_laps = 0
+        self.leg_index = 0
+        self.orientation_mode = "compass_locked"
+        self.active_routine = "sentry"
+        self.state = "RUNNING"
+        self._set_leds("police")
+        self._emit_sound("ACK_MISSION_START")
+        return self.get_status()
+
     compass_box = start_compass_box
     circle = start_circle
+    polygon = start_polygon
+    sentry = start_sentry
 
     def stop(self, reason="Operator stopped"):
         was_running = self.is_active()
@@ -403,7 +609,13 @@ class PatternRunner:
             return (self.psi_0_deg - math.degrees(math.atan2(dy_m, dx_m))) % 360.0
         return self.psi_target_deg
 
-    def _step_compass_box_local_vel(self):
+    def _step_compass_box_local_vel(self, dt=0.020):
+        if self._dwell_rem_s > 0.0:
+            self._dwell_rem_s -= dt
+            if self._dwell_rem_s > 0.0:
+                return 0.0, 0.0, True
+            self._dwell_rem_s = 0.0
+
         idx = self.leg_index
         dx_m = self._wp_x_m[idx] - self.local_x_m
         dy_m = self._wp_y_m[idx] - self.local_y_m
@@ -425,7 +637,12 @@ class PatternRunner:
                     return 0.0, 0.0, False
                 idx = 0
                 self._emit_sound("ACK_COMMAND")
+            else:
+                self._emit_sound("ACK_COMMAND")
             self.leg_index = idx
+            if self.vertex_dwell_s > 0.0:
+                self._dwell_rem_s = self.vertex_dwell_s
+                return 0.0, 0.0, True
             dx_m = self._wp_x_m[idx] - self.local_x_m
             dy_m = self._wp_y_m[idx] - self.local_y_m
             rem_m = math.sqrt(dx_m * dx_m + dy_m * dy_m)
@@ -536,7 +753,7 @@ class PatternRunner:
 
         omega_ff_dps = 0.0
         if self.active_routine == "compass_box":
-            vx_loc_mps, vy_loc_mps, keep_going = self._step_compass_box_local_vel()
+            vx_loc_mps, vy_loc_mps, keep_going = self._step_compass_box_local_vel(dt)
             if not keep_going:
                 self.cmd_vx_mps = 0.0
                 self.cmd_vy_mps = 0.0
@@ -544,6 +761,16 @@ class PatternRunner:
                 return 0.0, 0.0, 0.0, False
             half_s = 0.5 * self.side_length_m
             self.psi_target_deg = self._compute_target_heading_deg(vx_loc_mps, vy_loc_mps, half_s, -half_s)
+        elif self.active_routine in ("polygon", "sentry"):
+            vx_loc_mps, vy_loc_mps, keep_going = self._step_compass_box_local_vel(dt)
+            if not keep_going:
+                self.cmd_vx_mps = 0.0
+                self.cmd_vy_mps = 0.0
+                self.cmd_omega_dps = 0.0
+                return 0.0, 0.0, 0.0, False
+            cx_m = self._poly_cx_m if self.active_routine == "polygon" else 0.0
+            cy_m = self._poly_cy_m if self.active_routine == "polygon" else 0.0
+            self.psi_target_deg = self._compute_target_heading_deg(vx_loc_mps, vy_loc_mps, cx_m, cy_m)
         elif self.active_routine == "circle":
             vx_loc_mps, vy_loc_mps, omega_ff_dps, keep_going = self._step_circle_local_vel()
             if not keep_going:

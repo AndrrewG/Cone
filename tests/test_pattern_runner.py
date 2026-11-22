@@ -1375,5 +1375,124 @@ class TestRoutinesHttpApiAndSafetyInterlocks(unittest.TestCase):
         self.assertFalse(self.app.patterns.is_active())
 
 
+class PolygonAndSentryRoutineTests(unittest.TestCase):
+    def setUp(self):
+        self.imu = MockIMU(heading_deg=0.0)
+        self.leds = MockLEDs()
+        self.sounds = []
+        self.kin = Omni3Kinematics(max_speed_mps=1.297)
+        self.runner = PatternRunner(
+            kinematics=self.kin,
+            imu=self.imu,
+            led_controller=self.leds,
+            sound_callback=self.sounds.append,
+        )
+
+    def _step_closed_loop(self, dt_s=0.020):
+        w0, w1, w2, active = self.runner.step(dt_s=dt_s)
+        self.imu.heading_deg = (self.imu.heading_deg - self.runner.cmd_omega_dps * dt_s) % 360.0
+        self.imu.gz_dps = self.runner.cmd_omega_dps
+        return w0, w1, w2, active
+
+    def test_polygon_circumradius_bounds_and_triangle_completion(self):
+        with self.assertRaises(ValueError):
+            self.runner.start_polygon(sides=2, side_length_m=0.5)
+        with self.assertRaises(ValueError):
+            self.runner.start_polygon(sides=25, side_length_m=0.5)
+
+        self.runner.start_polygon(
+            sides=3,
+            side_length_m=0.60,
+            laps=1,
+            vertex_dwell_s=0.10,
+            orientation_mode="compass_locked",
+            speed_mps=0.30,
+            preset="indoor",
+        )
+        expected_r = 0.60 / (2.0 * math.sin(math.pi / 3.0))
+        self.assertAlmostEqual(self.runner.polygon_circumradius_m, expected_r, places=5)
+        self.assertEqual(self.runner._wp_count, 3)
+
+        dwell_zero_ticks = 0
+        for _ in range(1200):
+            if not self.runner.is_active():
+                break
+            self._step_closed_loop(dt_s=0.020)
+            if self.runner._dwell_rem_s > 0.0:
+                dwell_zero_ticks += 1
+
+        self.assertEqual(self.runner.state, "COMPLETED")
+        self.assertGreater(dwell_zero_ticks, 0)
+        self.assertAlmostEqual(self.runner.local_x_m, 0.0, delta=0.05)
+        self.assertAlmostEqual(self.runner.local_y_m, 0.0, delta=0.05)
+        self.assertIn("EVENT_MISSION_COMPLETE", self.sounds)
+
+    def test_export_polygon_as_mission_schema_and_bounds(self):
+        with self.assertRaises(ValueError):
+            self.runner.export_polygon_as_mission(sides=25)
+
+        self.imu.heading_deg = 90.0  # facing East
+        mission = self.runner.export_polygon_as_mission(
+            sides=6,
+            side_length_m=0.50,
+            vertex_dwell_s=0.4,
+            orientation_mode="compass_locked",
+            preset="indoor",
+        )
+        self.assertEqual(mission["schema"], "arse-mission/v1")
+        self.assertTrue(mission["anchor_to_current_gps"])
+        self.assertEqual(mission["style"], "glide")
+        self.assertEqual(len(mission["waypoints"]), 6)
+        # First leg (+X body = East when heading=90 deg) -> north_m=0, east_m=+0.50
+        self.assertAlmostEqual(mission["waypoints"][0]["north_m"], 0.0, places=2)
+        self.assertAlmostEqual(mission["waypoints"][0]["east_m"], 0.50, places=2)
+        # Final vertex closes back to origin
+        self.assertAlmostEqual(mission["waypoints"][-1]["north_m"], 0.0, places=2)
+        self.assertAlmostEqual(mission["waypoints"][-1]["east_m"], 0.0, places=2)
+
+    def test_sentry_picket_oscillates_laterally_holding_heading_and_police_leds(self):
+        self.imu.heading_deg = 45.0
+        self.runner.start_sentry(
+            width_m=0.80,
+            dwell_s=0.06,
+            speed_mps=0.30,
+            laps=1,
+            preset="indoor",
+        )
+        self.assertEqual(self.runner.active_routine, "sentry")
+        self.assertIn("police", self.leds.modes)
+
+        y_vals = []
+        for _ in range(1000):
+            if not self.runner.is_active():
+                break
+            self._step_closed_loop(dt_s=0.020)
+            y_vals.append(self.runner.local_y_m)
+            # Heading stays locked near 45 deg
+            self.assertAlmostEqual(self.runner.psi_target_deg, 45.0, places=3)
+
+        self.assertEqual(self.runner.state, "COMPLETED")
+        self.assertGreater(max(y_vals), 0.35)
+        self.assertLess(min(y_vals), -0.35)
+
+
+class TelemetryDrainHardeningTests(unittest.TestCase):
+    def test_drain_timeout_prevents_stalled_socket_deadlock(self):
+        import asyncio
+        from telemetry_server import TelemetryServer
+
+        class _HungWriter:
+            async def drain(self):
+                await asyncio.sleep(10)
+
+        srv = TelemetryServer(app=None, port=0)
+
+        async def _run():
+            with self.assertRaises(asyncio.TimeoutError):
+                await srv._drain(_HungWriter(), timeout_s=0.05)
+
+        asyncio.run(_run())
+
+
 if __name__ == "__main__":
     unittest.main()

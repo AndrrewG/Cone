@@ -278,15 +278,14 @@ class SentryAndAudioTests(unittest.TestCase):
     def test_wifi_power_save_avoids_aggressive_cyw43_sleep(self):
         wifi = ConeWiFi()
         wlan_cls = sys.modules["network"].WLAN
-        wifi.mode = "STA"
-        wifi._sta = wlan_cls(wlan_cls.STA_IF)
+        wifi.mode = "AP"
+        wifi._ap = wlan_cls(wlan_cls.AP_IF)
 
         wifi.set_power_save(True)
+        self.assertTrue(wifi._power_save_enabled)
+        self.assertNotIn(wlan_cls.PM_POWERSAVE, wifi._ap.pm_history)
         wifi.set_power_save(False)
-
-        self.assertEqual(wifi._sta.pm_history[0], wlan_cls.PM_PERFORMANCE)
-        self.assertNotEqual(wifi._sta.pm_history[0], wlan_cls.PM_POWERSAVE)
-        self.assertEqual(wifi._sta.pm_history[1], wlan_cls.PM_NONE)
+        self.assertFalse(wifi._power_save_enabled)
 
     def test_sentry_lifecycle_and_vibration_free_rearm_baseline(self):
         yukon = FakeYukon(main_on=True)
@@ -576,32 +575,43 @@ class TestChassisGeometryAndImuMounting(unittest.TestCase):
             def __init__(self, iface):
                 self.iface = iface
                 self.pm_calls = []
-                self.connected = False
+                self.is_active = (iface == _FakeWlan.STA_IF)
+                self.essid = None
+                self.scan_called = False
+                self.connect_called = False
                 _FakeWlan.instances.append(self)
 
             def active(self, val=None):
-                return True
+                if val is not None:
+                    self.is_active = bool(val)
+                return self.is_active
+
+            def disconnect(self):
+                pass
 
             def config(self, *args, **kwargs):
                 if args and args[0] == "mac":
                     return b"\x28\xcd\xc1\x01\x02\x03"
+                if "essid" in kwargs:
+                    self.essid = kwargs["essid"]
                 if "pm" in kwargs:
                     self.pm_calls.append(kwargs["pm"])
 
             def scan(self):
+                self.scan_called = True
                 return [(b"HomeLAN", b"", 6, -52, 3, 1)]
 
             def connect(self, ssid, pwd):
-                self.connected = True
+                self.connect_called = True
 
             def isconnected(self):
-                return self.connected
+                return False
 
             def ifconfig(self):
-                return ("192.168.50.13", "255.255.255.0", "192.168.50.1", "192.168.50.1")
+                return ("192.168.4.1", "255.255.255.0", "192.168.4.1", "192.168.4.1")
 
             def status(self, key):
-                return -52
+                return None
 
         net_mod.STA_IF = 0
         net_mod.AP_IF = 1
@@ -611,39 +621,26 @@ class TestChassisGeometryAndImuMounting(unittest.TestCase):
         sys.modules.pop("drivers.wifi_manager", None)
         try:
             from drivers.wifi_manager import ConeWiFi
-            cw = ConeWiFi()
-            cw._load_configured_networks = lambda: [("HomeLAN", "pw12345678")]
-            st = cw.connect_or_start_ap()
-            self.assertEqual(st["mode"], "STA")
-            self.assertIn(0xA11140, _FakeWlan.instances[0].pm_calls)
-            self.assertEqual(_FakeWlan.instances[0].pm_calls[-1], 0xA11140)
+            cw = ConeWiFi(ap_ssid="TrafficCone")
+            st = cw.start_ap()
+            self.assertEqual(st["mode"], "AP")
+            self.assertEqual(st["ssid"], "TrafficCone")
+            self.assertEqual(st["ip"], "192.168.4.1")
 
-            # Simulate overnight router disconnect -> non-blocking check_link() throttles & reconnects
-            wlan = _FakeWlan.instances[0]
-            connect_calls = []
-            wlan.connected = False
+            sta_wlan = [w for w in _FakeWlan.instances if w.iface == 0][0]
+            ap_wlan = [w for w in _FakeWlan.instances if w.iface == 1][0]
+            self.assertFalse(sta_wlan.is_active)
+            self.assertFalse(sta_wlan.scan_called)
+            self.assertFalse(sta_wlan.connect_called)
+            self.assertTrue(ap_wlan.is_active)
+            self.assertEqual(ap_wlan.essid, "TrafficCone")
+            self.assertIn(0xA11140, ap_wlan.pm_calls)
 
-            def _async_connect(ssid, pwd):
-                connect_calls.append((ssid, pwd))
-
-            wlan.connect = _async_connect
-            time._mock_ms += 5000
-            self.assertFalse(cw.check_link())
-            self.assertEqual(len(connect_calls), 0)  # < 15s backoff
-
-            time._mock_ms += 11000
-            self.assertFalse(cw.check_link())
-            self.assertEqual(connect_calls, [("HomeLAN", "pw12345678")])
-
-            # Immediate next 1 Hz tick must NOT re-spam wlan.connect()
-            time._mock_ms += 1000
-            self.assertFalse(cw.check_link())
-            self.assertEqual(len(connect_calls), 1)
-
-            # Once CYW43 finishes associating, check_link() marks link healthy again
-            wlan.connected = True
+            # check_link() keeps AP active and restarts it if deactivated
             self.assertTrue(cw.check_link())
-            self.assertFalse(cw._reconnecting)
+            cw._ap.is_active = False
+            self.assertTrue(cw.check_link())
+            self.assertTrue(cw._ap.is_active)
         finally:
             if old_net is None:
                 sys.modules.pop("network", None)
